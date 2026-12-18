@@ -32,6 +32,8 @@ dependencies = [
 
 [project.optional-dependencies]
 tables = ["h5py"]     # only tools/make_atom_data.py needs this
+fast = ["numba"]      # compiled block Krylov kernels (impurity model); used when importable
+gpu = ["cupy-cuda12x"]   # XAS_RIXS_DEVICE=gpu: block Krylov kernels on an NVIDIA GPU
 test = ["pytest"]
 dev = ["pytest", "h5py"]
 

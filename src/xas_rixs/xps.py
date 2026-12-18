@@ -31,7 +31,7 @@ import scipy.linalg as la
 
 from .lineshape import broaden, gamma_at
 from .model import IonModel, build_hamiltonians
-from .solver import (build_operator, lowest_states, multi_lanczos,
+from .solver import (build_operator, initial_digest, lowest_states, multi_lanczos,
                      reference_offset, thermal_states)
 
 
@@ -70,7 +70,7 @@ class XPSResult:
 
 def xps(model: IonModel, omega=None, *, gamma_c=None, gauss_fwhm: float = 0.0,
         n_points: int = 2000, normalize: bool = False,
-        verbose: bool = False) -> XPSResult:
+        verbose: bool = False, initial=None) -> XPSResult:
     """Core-level photoemission of ``model`` at the core level ``model.edge``.
 
     ``edge`` names the core level as for XAS (``'L23'`` = 2p, ``'M1'`` = 3s,
@@ -79,6 +79,11 @@ def xps(model: IonModel, omega=None, *, gamma_c=None, gauss_fwhm: float = 0.0,
     2p(1/2) line is broader than 2p(3/2)); default: the tabulated width.
     ``model.method`` picks exact final states (dense, with a configuration
     decomposition) or Ritz poles from a Krylov space (``n_kryl``).
+
+    ``initial`` is an optional :class:`~xas_rixs.IonSolution` of the same
+    model; its initial eigenstates are reused when its initial Hamiltonian is
+    identical to this one (same :func:`~xas_rixs.solver.initial_digest`),
+    which saves the second ground-state solve.
     """
     t0 = time.time()
     if verbose:
@@ -88,8 +93,11 @@ def xps(model: IonModel, omega=None, *, gamma_c=None, gauss_fwhm: float = 0.0,
     space_i, space_f = H['space_i'], H['space_n']
     mask = info['v_mask']
 
-    Hi = build_operator(H, 'i')
-    E_i, V_i, complete = lowest_states(Hi, model)
+    if initial is not None and initial.info.get('initial_digest') == initial_digest(H):
+        E_i, V_i, complete = initial.E_i, initial.V_i, initial.complete_i
+    else:
+        Hi = build_operator(H, 'i')
+        E_i, V_i, complete = lowest_states(Hi, model)
     gs, p = thermal_states(E_i, model)
     nd_i = space_i.occupation(mask)
     configs = [int(k) for k in np.unique(np.concatenate(

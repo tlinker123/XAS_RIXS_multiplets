@@ -266,7 +266,7 @@ def two_fermion_sparse(emat: np.ndarray, left: FockSpace, right: FockSpace,
 
 def four_fermion_sparse(umat: np.ndarray, left: FockSpace,
                         right: Optional[FockSpace] = None,
-                        tol: float = 1e-10, orbitals=None) -> sp.csr_matrix:
+                        tol: float = 1e-10, orbitals=None, _local: bool = False) -> sp.csr_matrix:
     r"""``<L| sum_ijkl U_ijkl f^dag_i f^dag_j f_k f_l |R>`` as a sparse matrix.
 
     The index convention matches :func:`edrixs.four_fermion`.  ``orbitals``
@@ -277,6 +277,8 @@ def four_fermion_sparse(umat: np.ndarray, left: FockSpace,
     right = left if right is None else right
     omap = (np.arange(umat.shape[0]) if orbitals is None
             else np.asarray(orbitals, dtype=np.int64))
+    if orbitals is not None and not _local:
+        return _four_fermion_spectators(umat, left, right, tol, omap)
     rows, cols, vals = [], [], []
     nz = np.argwhere(np.abs(umat) > tol)
     all_idx = np.arange(len(right), dtype=np.int64)
@@ -305,6 +307,42 @@ def four_fermion_sparse(umat: np.ndarray, left: FockSpace,
             cols.append(col[ok])
             vals.append(uval * sgn[ok])
     return _assemble(rows, cols, vals, (len(left), len(right)))
+
+
+def _four_fermion_spectators(umat, left, right, tol, omap) -> sp.csr_matrix:
+    """:func:`four_fermion_sparse` when ``umat`` acts on a subset of the orbitals.
+
+    The other orbitals (the bath) are spectators: the operator maps
+    ``(local, bath) -> (local', bath)`` with the amplitude of the local
+    configurations alone.  Each Coulomb term holds an even number of
+    operators on orbitals above any spectator (the core: one f+ and one f,
+    or two of each), and the spectator occupation does not change, so the
+    spectator parities cancel.  The matrix is therefore built once on the few
+    distinct local configurations and copied onto every spectator
+    configuration: the cost follows the number of non-zeros, not
+    (Coulomb terms) x (states).
+    """
+    mask = 0
+    for o in set(int(o) for o in omap):
+        mask |= 1 << o
+    mask = np.int64(mask)
+    rloc, lloc = right.states & mask, left.states & mask
+    loc_r, loc_l = np.unique(rloc), np.unique(lloc)
+    nbits = max(left.norb, right.norb)
+    U = four_fermion_sparse(umat, FockSpace(loc_l, nbits), FockSpace(loc_r, nbits), tol=tol,
+                            orbitals=omap, _local=True).tocoo()
+    if U.nnz == 0:
+        return _assemble([], [], [], (len(left), len(right)))
+    order = np.argsort(rloc, kind='stable')
+    start = np.searchsorted(rloc[order], loc_r, side='left')
+    stop = np.searchsorted(rloc[order], loc_r, side='right')
+    cnt = (stop - start)[U.col]
+    entry = np.repeat(np.arange(U.nnz), cnt)
+    offs = np.arange(cnt.sum()) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+    col = order[start[U.col][entry] + offs]
+    st = (right.states[col] & ~mask) | loc_l[U.row][entry]
+    pos, ok = left.index(st)
+    return _assemble([pos[ok]], [col[ok]], [U.data[entry][ok]], (len(left), len(right)))
 
 
 def annihilation_sparse(iorb: int, left: FockSpace, right: FockSpace) -> sp.csr_matrix:

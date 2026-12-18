@@ -12,6 +12,8 @@ intermediate state :math:`v^{n+1}\\underline{c}` or the XPS final state
 
 from __future__ import annotations
 
+import functools
+
 __all__ = ['IonModel', 'build_hamiltonians', 'replace_model']
 
 import warnings
@@ -414,6 +416,15 @@ def _valence_onebody(model: IonModel, v_letter: str, norb_v: int, shells: list,
     return out
 
 
+@functools.lru_cache(maxsize=16)
+def _umat_slater(case, *slater):
+    """edrixs.get_umat_slater, memoised: one sample builds the same tensors for XAS,
+    XPS and its labels.  Read-only, so a cached tensor cannot be changed in place."""
+    u = edrixs.get_umat_slater(case, *slater)
+    u.flags.writeable = False
+    return u
+
+
 def build_hamiltonians(model: IonModel, verbose: bool = False,
                        process: str = 'xas') -> dict:
     """One-body matrices, Coulomb tensors, Fock spaces and transition operators.
@@ -453,8 +464,8 @@ def build_hamiltonians(model: IonModel, verbose: bool = False,
     # ---- Coulomb (impurity + core only) ----------------------------------
     s_i, s_n = _slater(model, par)
     names = par['names']
-    umat_i = edrixs.get_umat_slater(case, *[s_i[nm] for nm in names])
-    umat_n = edrixs.get_umat_slater(case, *[s_n[nm] for nm in names])
+    umat_i = _umat_slater(case, *[float(s_i[nm]) for nm in names])
+    umat_n = _umat_slater(case, *[float(s_n[nm]) for nm in names])
 
     # ---- one-body -----------------------------------------------------------
     ten_dq_n = model.ten_dq if model.ten_dq_n is None else model.ten_dq_n

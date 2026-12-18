@@ -41,6 +41,7 @@ from .lineshape import broaden, gamma_at
 from .polarization import polarization_label, polarization_terms
 from .solver import IonSolution, multi_lanczos as _multi_lanczos
 from .solver import lanczos_resolvent as _resolvent
+from .solver import multi_resolvent as _multi_resolvent
 
 
 def _jsonable(obj):
@@ -104,6 +105,7 @@ def xas(ion: IonSolution, omega=None, *, pol='isotropic', thin: float = np.pi / 
     """
     gamma_spec = ion.gamma_c if gamma_c is None else gamma_c
     terms = polarization_terms(pol, thin, phi, scatter_axis, 'in', ion.npol)
+    ion.prefetch_absorption([(g, vec) for g in ion.gs for vec, _ in terms])
     pe, pw = [], []
     for g, pg in zip(ion.gs, ion.p):
         for vec, wt in terms:
@@ -169,6 +171,9 @@ def _bin_poles(e: np.ndarray, w: np.ndarray, grid0: float, step: float, nbin: in
     return out
 
 
+_RIXS_BLOCK_COLS = 256     #: columns per block Lanczos run of the final states
+
+
 def _rixs_krylov(ion, z, t_in, t_out, pole_bin):
     """Kramers-Heisenberg with Krylov final states (incomplete initial set).
 
@@ -182,25 +187,47 @@ def _rixs_krylov(ion, z, t_in, t_out, pole_bin):
     common loss grid of step ``pole_bin``.
     """
     collected = []                                   # (k_in, energies, weights)
+    blocks, jobs = [], []
+    wave = {}                                        # (g, k_in) -> (dim_n, n_in)
+    if ion.method != 'exact':
+        # every intermediate wave packet from one block resolvent
+        todo = []
+        for g in ion.gs:
+            for k, (vin, _) in enumerate(t_in):
+                b = sum(vin[q] * (ion.trans[q] @ ion.V_i[:, g]) for q in range(ion.npol))
+                if np.linalg.norm(b) >= 1e-14:
+                    todo.append(((g, k), b))
+        if todo:
+            Xs = _multi_resolvent(ion.H_n, np.column_stack([b for _, b in todo]),
+                                  np.array([z + ion.E_i[g] for (g, _), _ in todo]),
+                                  ion.model.n_kryl)
+            for j, (key, _) in enumerate(todo):
+                wave[key] = Xs[:, j, :]
     for g, pg in zip(ion.gs, ion.p):
         Eg = ion.E_i[g]
-        for vin, win in t_in:
+        for kin, (vin, win) in enumerate(t_in):
             if ion.method == 'exact':
                 theta, c, R = ion.absorption_poles(g, vin, keep_basis=True)
                 if len(theta) == 0:
                     continue
                 X = R @ (c[:, None] / (z[None, :] + Eg - theta[:, None]))
             else:
-                b = sum(vin[k] * (ion.trans[k] @ ion.V_i[:, g]) for k in range(ion.npol))
-                if np.linalg.norm(b) < 1e-14:
+                if (g, kin) not in wave:
                     continue
-                X = _resolvent(ion.H_n, b, z + Eg, ion.model.n_kryl)   # (dim_n, n_in)
+                X = wave[(g, kin)]                                      # (dim_n, n_in)
             for vout, wout in t_out:
                 A = sum(vout[k] * ion.trans[k] for k in range(ion.npol))
-                F = A.conj().T @ X                                      # (dim_i, n_in)
-                for k, (th_f, w_f) in enumerate(_multi_lanczos(
-                        ion.H_i, F, ion.model.n_kryl_f)):
-                    collected.append((k, th_f - Eg, pg * win * wout * w_f))
+                blocks.append(A.conj().T @ X)                           # (dim_i, n_in)
+                jobs.append((Eg, pg * win * wout))
+    # every scattered vector in a few block runs: H_i is streamed once per
+    # Lanczos step for all of them (the columns are independent runs)
+    per = max(1, _RIXS_BLOCK_COLS // len(z))
+    for b0 in range(0, len(blocks), per):
+        res = _multi_lanczos(ion.H_i, np.hstack(blocks[b0:b0 + per]), ion.model.n_kryl_f)
+        for b, (Eg, fac) in enumerate(jobs[b0:b0 + per]):
+            for k in range(len(z)):
+                th_f, w_f = res[b * len(z) + k]
+                collected.append((k, th_f - Eg, fac * w_f))
     e_all = np.concatenate([e for _, e, _ in collected]) if collected else np.zeros(1)
     lo = np.floor(e_all.min() / pole_bin) * pole_bin
     nbin = int(np.ceil((e_all.max() - lo) / pole_bin)) + 2

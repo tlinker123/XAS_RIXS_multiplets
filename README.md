@@ -226,6 +226,38 @@ Measured on one laptop:
 | Fe³⁺ L₂,₃ | 252 | 1 260 | 1.2 s | 0.1 s | 0.02 s |
 | Gd³⁺ M₄,₅ (Lanczos) | 3 432 | 30 030 | 15 s | 0.05 s | 80 s, ~3 GB |
 
+### Faster Krylov loops for the impurity model
+
+For the impurity model the cost is in the Lanczos runs, and on a loaded node
+they are limited by memory bandwidth, not arithmetic. Three things cut it:
+
+* **Real Hamiltonian, real product.** Without a field the Hamiltonian is real in
+  the EDRIXS basis; `solver.hmul` multiplies its real part with the interleaved
+  real and imaginary parts of the vectors (bitwise the same as the complex
+  product, half the matrix bytes). A field with a y component adds a small
+  imaginary matrix.
+* **Block runs.** The Lanczos runs of one sample are independent, so the RIXS
+  final-state runs, the intermediate-state resolvents and the XAS absorption runs
+  of all initial states and polarisations go through one block recursion: the
+  matrix is read once per step for all of them. With numba installed
+  (`pip install .[fast]`) the recursion is a compiled kernel with fewer passes over
+  memory, on a reverse Cuthill-McKee ordered matrix (`XAS_RIXS_NUMBA=0` restores the
+  numpy loops).
+* **One ground state for XAS, RIXS and XPS.** `xps(model, ..., initial=ion)` reuses
+  the initial eigenstates of a solved `IonSolution` when the initial Hamiltonian is
+  identical (`solver.initial_digest`); the dataset driver does this.
+
+`XAS_RIXS_DEVICE=gpu` (with CuPy, `pip install .[gpu]`) runs the block recursion on
+an NVIDIA GPU; the rest of a sample stays on the CPU, so give each GPU several
+worker processes (CUDA MPS).
+
+The Lanczos runs are not reorthogonalised, so the poles they return depend on
+rounding: a change in the last bit of the inputs moves the broadened L-edge XAS of
+some samples by up to ~3e-3 (relative to its maximum). The fast paths change the
+order of floating-point operations, so they agree with the numpy code to that level,
+not bitwise; on converged (small) problems they agree to ~1e-11
+(`tests/test_fast_paths.py`).
+
 ## Examples
 
 ### Single-ion model

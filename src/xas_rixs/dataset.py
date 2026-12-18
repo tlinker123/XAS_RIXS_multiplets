@@ -435,7 +435,8 @@ def simulate(theta: dict, spec: dict) -> dict:
             out[name] = r.intensity
         elif kind == 'xps':
             r = xps(model_from_theta(theta, spec, edge), np.asarray(ob['omega']),
-                    gamma_c=ob.get('gamma_c'), gauss_fwhm=ob.get('gauss_fwhm', 0.0))
+                    gamma_c=ob.get('gamma_c'), gauss_fwhm=ob.get('gauss_fwhm', 0.0),
+                    initial=solved.get(edge))
             out[name] = r.intensity
             if spec.get('sticks'):
                 out[f'{name}_sticks'] = _pad(r.poles, spec.get('max_sticks', 4000))

@@ -8,6 +8,8 @@ from __future__ import annotations
 __all__ = ['broaden', 'gamma_at', 'lanczos', 'continued_fraction',
            'gauss_convolve']
 
+import os
+
 import numpy as np
 from scipy.special import wofz
 
@@ -37,6 +39,9 @@ def gamma_at(spec, energies):
     return np.interp(energies, arr[order, 0], arr[order, 1])
 
 
+_GPU_MIN_WORK = 100_000    #: poles x grid points above which XAS_RIXS_DEVICE=gpu broadens on the GPU
+
+
 def broaden(pole_e: np.ndarray, pole_w: np.ndarray, grid: np.ndarray,
             gamma, gauss_fwhm: float = 0.0, chunk: int = 4096) -> np.ndarray:
     """Sum of Voigt profiles, one per pole.
@@ -47,6 +52,10 @@ def broaden(pole_e: np.ndarray, pole_w: np.ndarray, grid: np.ndarray,
     per_pole = np.ndim(gamma) > 0
     gam = np.broadcast_to(np.asarray(gamma, dtype=float).ravel(),
                           (len(pole_e),)) if per_pole else float(gamma)
+    if (np.size(grid) * len(pole_e) >= _GPU_MIN_WORK
+            and os.environ.get('XAS_RIXS_DEVICE', 'cpu').lower() in ('gpu', 'cuda')):
+        from . import _gpu
+        return _gpu.broaden(pole_e, pole_w, np.asarray(grid, dtype=float), gam, per_pole, sigma)
     out = np.zeros_like(grid, dtype=float)
     for start in range(0, len(pole_e), chunk):
         sl = slice(start, start + chunk)

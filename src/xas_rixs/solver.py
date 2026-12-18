@@ -31,6 +31,7 @@ from __future__ import annotations
 __all__ = ['IonSolution', 'solve_ion', 'lowest_states', 'thermal_states',
            'multi_lanczos', 'lanczos_resolvent', 'complete_lowest']
 
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -43,6 +44,7 @@ import warnings
 
 import edrixs
 
+from . import _kernels
 from .fock import four_fermion_sparse, two_fermion_sparse
 from .lineshape import broaden
 from .model import IonModel, build_hamiltonians
@@ -57,9 +59,90 @@ def build_operator(H: dict, which: str) -> sp.csr_matrix:
             + two_fermion_sparse(H['emat_' + which], space, space)).tocsr()
 
 
+def initial_digest(H: dict) -> str:
+    """Fingerprint of the initial Hamiltonian of a :func:`build_hamiltonians` result.
+
+    Two builds with the same digest (e.g. ``process='xas'`` and ``'xps'`` of one
+    model) have the same initial Hamiltonian in the same Fock basis, so one set
+    of initial eigenstates serves both.
+    """
+    import hashlib
+    h = hashlib.sha1()
+    for arr in (H['emat_i'], H['umat_i'], H['space_i'].states,
+                np.asarray(H.get('umat_orbitals', ()))):
+        a = np.ascontiguousarray(arr)
+        h.update(str((a.dtype, a.shape)).encode())
+        h.update(a.tobytes())
+    return h.hexdigest()
+
+
+def _use_gpu() -> bool:
+    """Block Krylov kernels on the GPU (``XAS_RIXS_DEVICE=gpu``, needs CuPy)."""
+    if os.environ.get('XAS_RIXS_DEVICE', 'cpu').lower() not in ('gpu', 'cuda'):
+        return False
+    from . import _gpu
+    if not _gpu.HAVE_CUPY:
+        raise RuntimeError('XAS_RIXS_DEVICE=gpu needs CuPy')
+    return True
+
+
+def _use_numba() -> bool:
+    """Block Krylov kernels: numba on the CPU (``XAS_RIXS_NUMBA=0`` turns them off) or
+    the GPU; otherwise the numpy loops."""
+    return _use_gpu() or (_kernels.HAVE_NUMBA and os.environ.get('XAS_RIXS_NUMBA', '1') != '0')
+
+
+def _real_split(H: sp.csr_matrix):
+    """``(Re H, Im H or None)`` as real CSR matrices, cached on ``H``.
+
+    Without a magnetic field the Hamiltonian is real in the EDRIXS basis
+    (Coulomb, spin-orbit, cubic and tetragonal fields, hopping), and with one
+    only the Zeeman terms of a field with a y component are imaginary.
+    """
+    split = getattr(H, '_xr_split', None)
+    if split is None:
+        if np.iscomplexobj(H.data):
+            re = sp.csr_matrix((np.ascontiguousarray(H.data.real), H.indices, H.indptr),
+                               shape=H.shape)
+            im = None
+            if np.any(H.data.imag):
+                im = sp.csr_matrix((H.data.imag.copy(), H.indices.copy(), H.indptr.copy()),
+                                   shape=H.shape)      # copies: eliminate_zeros works in place
+                im.eliminate_zeros()
+        else:
+            re, im = H, None
+        split = (re, im)
+        H._xr_split = split
+    return split
+
+
+def hmul(H: sp.csr_matrix, X: np.ndarray) -> np.ndarray:
+    """``H @ X`` for a complex vector or block ``X``.
+
+    The real part of ``H`` multiplies the interleaved real and imaginary parts
+    of ``X`` as one real block, so the matrix values are read as 8 bytes, not
+    16.  For a real ``H`` every element is the same sum, in the same order, as
+    the complex product: the result is bitwise identical.  An imaginary part
+    (a field with a y component) is added from its own, much sparser, matrix.
+    """
+    re, im = _real_split(H)
+    X = np.ascontiguousarray(X, dtype=complex)
+    Xr = X.view(np.float64).reshape(X.shape[0], -1)
+    Y = np.ascontiguousarray(re @ Xr).view(complex).reshape(X.shape)
+    if im is not None:
+        Y += 1j * np.ascontiguousarray(im @ Xr).view(complex).reshape(X.shape)
+    return Y
+
+
+def _hop(H: sp.csr_matrix) -> sla.LinearOperator:
+    """``H`` as a LinearOperator that multiplies with :func:`hmul` (for ARPACK)."""
+    return sla.LinearOperator(H.shape, dtype=complex, matvec=lambda x: hmul(H, x),
+                              matmat=lambda x: hmul(H, x))
+
+
 def _rayleigh_ritz(H, V):
     V, _ = la.qr(V, mode='economic')
-    E, U = la.eigh(V.conj().T @ (H @ V))
+    E, U = la.eigh(V.conj().T @ hmul(H, V))
     return E, V @ U
 
 
@@ -107,14 +190,14 @@ def complete_lowest(H: sp.csr_matrix, k: int, tol: float = 1e-8, seed: int = 0):
     rng = np.random.default_rng(seed)
     v0 = rng.standard_normal(n).astype(complex)
     ncv = int(min(n - 1, max(2 * k + 1, 40)))
-    _, V = _eigsh_sa(H, k, ncv, v0)
+    _, V = _eigsh_sa(_hop(H), k, ncv, v0)
     E, V = _rayleigh_ritz(H, V)
     scale = float(np.abs(E).max() + 1.0)
     for _ in range(32):
         shift = 10.0 * scale + 100.0
         Vc = V
         op = sla.LinearOperator((n, n), dtype=complex,
-                                matvec=lambda x: H @ x + shift * (Vc @ (Vc.conj().T @ x)))
+                                matvec=lambda x: hmul(H, x) + shift * (Vc @ (Vc.conj().T @ x)))
         kd = int(min(max(4, k // 2), n - V.shape[1] - 2))
         if kd < 1:
             break
@@ -203,6 +286,8 @@ def multi_lanczos(H: sp.csr_matrix, F: np.ndarray, m: int, tol: float = 1e-10):
     """
     dim, ncol = F.shape
     m = int(min(m, dim))
+    if _use_numba():
+        return _ritz_weights(*_lanczos_coefficients(H, F, m, tol))
     nrm = np.linalg.norm(F, axis=0)
     live = nrm > 1e-14
     Q = np.zeros_like(F)
@@ -212,7 +297,7 @@ def multi_lanczos(H: sp.csr_matrix, F: np.ndarray, m: int, tol: float = 1e-10):
     beta = np.zeros((m, ncol))
     length = np.where(live, m, 0)
     for k in range(m):
-        W = H @ Q
+        W = hmul(H, Q)
         a = np.real(np.einsum('ij,ij->j', Q.conj(), W))
         alpha[k] = a
         W -= Q * a + Qp * beta[k]
@@ -227,8 +312,112 @@ def multi_lanczos(H: sp.csr_matrix, F: np.ndarray, m: int, tol: float = 1e-10):
         beta[k + 1] = np.where(live, b, 0.0)
         Qp = Q
         Q = np.where(live, W / np.where(b > 0, b, 1.0), 0.0)
+    return _ritz_weights(alpha, beta, length, nrm)
+
+
+def _banded(H: sp.csr_matrix):
+    """``(perm, Re H, Im H or None)`` in reverse Cuthill-McKee order, cached on ``H``.
+
+    The Krylov loops are limited by memory traffic, mostly the rows of the
+    vector block gathered for every non-zero; with the non-zeros near the
+    diagonal those rows are reused from cache.  The recursion is the same in
+    any basis order, so only the rounding changes.
+    """
+    band = getattr(H, '_xr_band', None)
+    if band is None:
+        from scipy.sparse.csgraph import reverse_cuthill_mckee
+        re, im = _real_split(H)
+        perm = reverse_cuthill_mckee(re if im is None else (abs(re) + abs(im)).tocsr(),
+                                     symmetric_mode=True)
+
+        def permute(M):
+            if M is None:
+                return None
+            P = M[perm][:, perm].tocsr()
+            P.sort_indices()
+            return P
+        band = (perm, permute(re), permute(im))
+        H._xr_band = band
+    return band
+
+
+def _lanczos_coefficients(H, F, m, tol):
+    """``(alpha, beta, length, nrm)`` of independent Lanczos runs from every column of ``F``."""
+    if _use_gpu():
+        from . import _gpu
+        return _gpu.lanczos_coefficients(H, F, m, tol, _banded)
+    perm, re, im = _banded(H)
+    has_im = im is not None
+    im = im if has_im else re
+    return _kernels._multi_lanczos_core(re.indptr, re.indices, re.data, im.indptr, im.indices,
+                                        im.data, has_im, np.ascontiguousarray(F[perm], dtype=complex),
+                                        m, tol)
+
+
+def multi_ritz(H: sp.csr_matrix, F: np.ndarray, m: int, tol: float = 1e-10):
+    """``(theta, c)`` per column of ``F``: Ritz energies and amplitudes ``|F_j| S_0``.
+
+    The block form of the poles of :func:`_lanczos_ritz` (without a basis):
+    one sparse product per step for all columns.
+    """
+    dim = F.shape[0]
+    alpha, beta, length, nrm = _lanczos_coefficients(H, F, int(min(m, dim)), tol)
     out = []
+    for j in range(F.shape[1]):
+        n = int(length[j])
+        if n == 0:
+            out.append((np.zeros(0), np.zeros(0)))
+            continue
+        theta, S = la.eigh_tridiagonal(alpha[:n, j], beta[1:n, j])
+        out.append((theta, nrm[j] * S[0]))
+    return out
+
+
+def multi_resolvent(H: sp.csr_matrix, B: np.ndarray, zs: np.ndarray, m: int,
+                    tol: float = 1e-10) -> np.ndarray:
+    """:func:`lanczos_resolvent` for every column of ``B`` at once.
+
+    ``zs`` is ``(ncol, nz)``: column ``j`` is solved at ``zs[j]``.  Returns
+    ``(dim, ncol, nz)``.  Without numba it loops over the columns.
+    """
+    zs = np.asarray(zs, dtype=complex)
+    dim, ncol = B.shape
+    if not _use_numba():
+        return np.stack([lanczos_resolvent(H, B[:, j], zs[j], m, tol)
+                         for j in range(ncol)], axis=1)
+    m = int(min(m, dim))
+    B = np.ascontiguousarray(B, dtype=complex)
+    alpha, beta, length, nrm = _lanczos_coefficients(H, B, m, tol)
+    Y = np.zeros((m, ncol, zs.shape[1]), dtype=complex)
     for j in range(ncol):
+        used = int(length[j])
+        if used == 0:
+            continue
+        rhs = np.zeros(used, dtype=complex)
+        rhs[0] = nrm[j]
+        for t, z in enumerate(zs[j]):
+            ab = np.zeros((3, used), dtype=complex)
+            ab[0, 1:] = -beta[1:used, j]
+            ab[1] = z - alpha[:used, j]
+            ab[2, :-1] = -beta[1:used, j]
+            Y[:used, j, t] = la.solve_banded((1, 1), ab, rhs)
+    if _use_gpu():
+        from . import _gpu
+        return _gpu.resolvent_pass2(H, B, nrm, alpha, beta, length, Y, _banded)
+    out = np.zeros((dim, ncol, zs.shape[1]), dtype=complex)
+    perm, re, im = _banded(H)
+    has_im = im is not None
+    im = im if has_im else re
+    _kernels._resolvent_pass2(re.indptr, re.indices, re.data, im.indptr, im.indices, im.data,
+                              has_im, np.ascontiguousarray(B[perm]), nrm, alpha, beta, length,
+                              Y, out, perm.astype(np.int64))
+    return out
+
+
+def _ritz_weights(alpha, beta, length, nrm):
+    """``(theta, weight)`` per column from the Lanczos coefficients."""
+    out = []
+    for j in range(alpha.shape[1]):
         n = int(length[j])
         if n == 0:
             out.append((np.zeros(0), np.zeros(0)))
@@ -260,7 +449,7 @@ def lanczos_resolvent(H: sp.csr_matrix, b: np.ndarray, zs: np.ndarray, m: int,
     q, q_prev = b / nrm, np.zeros(n, dtype=complex)
     used = m
     for k in range(m):
-        w = H @ q
+        w = hmul(H, q)
         alpha[k] = np.real(np.vdot(q, w))
         w = w - alpha[k] * q - (beta[k] * q_prev if k else 0.0)
         bk = np.linalg.norm(w)
@@ -284,11 +473,15 @@ def lanczos_resolvent(H: sp.csr_matrix, b: np.ndarray, zs: np.ndarray, m: int,
         Y[:, j] = la.solve_banded((1, 1), ab, rhs)
     # second pass: the same vectors again
     q, q_prev = b / nrm, np.zeros(n, dtype=complex)
+    fused = _use_numba()
     for k in range(used):
-        out += np.outer(q, Y[k])
+        if fused:
+            _kernels._outer_add(out, q, Y[k])
+        else:
+            out += np.outer(q, Y[k])
         if k + 1 == used:
             break
-        w = H @ q - alpha[k] * q - (beta[k] * q_prev if k else 0.0)
+        w = hmul(H, q) - alpha[k] * q - (beta[k] * q_prev if k else 0.0)
         q_prev, q = q, w / beta[k + 1]
     return out
 
@@ -312,7 +505,7 @@ def _lanczos_ritz(H: sp.csr_matrix, v0: np.ndarray, nkryl: int,
     for k in range(m):
         if keep_basis:
             Q[k] = q
-        w = H @ q
+        w = hmul(H, q)
         alpha[k] = np.real(np.vdot(q, w))
         w = w - alpha[k] * q - (beta[k] * q_prev if k else 0.0)
         if keep_basis:
@@ -331,6 +524,9 @@ def _lanczos_ritz(H: sp.csr_matrix, v0: np.ndarray, nkryl: int,
     c = nrm * S[0]
     R = Q[:used].T @ S if keep_basis else None
     return theta, c, R
+
+
+_ABS_BLOCK_COLS = 64       #: columns per block Lanczos run of the absorption poles
 
 
 @dataclass
@@ -392,6 +588,30 @@ class IonSolution:
         return self.info['npol']
 
     # ---- intermediate-state poles ----------------------------------------
+    def prefetch_absorption(self, pairs):
+        """Compute the (Lanczos) absorption poles of many ``(g, vec)`` pairs at once.
+
+        One block Lanczos run (:func:`multi_ritz`) instead of one run per pair;
+        :meth:`absorption_poles` then finds them in its cache.  A no-op for an
+        exact intermediate state or without numba.
+        """
+        if self.method == 'exact' or not _use_numba():
+            return
+        todo, cols = [], []
+        for g, vec in pairs:
+            key = ('abs', int(g), np.round(vec, 12).tobytes(), False)
+            if key in self._cache or any(k == key for k, _ in todo):
+                continue
+            b = sum(vec[k] * (self.trans[k] @ self.V_i[:, g]) for k in range(self.npol))
+            if np.linalg.norm(b) < 1e-14:
+                continue
+            todo.append((key, b))
+        for k0 in range(0, len(todo), _ABS_BLOCK_COLS):
+            part = todo[k0:k0 + _ABS_BLOCK_COLS]
+            res = multi_ritz(self.H_n, np.column_stack([b for _, b in part]), self.model.n_kryl)
+            for (key, _), (theta, c) in zip(part, res):
+                self._cache[key] = (theta, c, None)
+
     def absorption_poles(self, g: int, vec: np.ndarray, keep_basis: bool = False):
         """``(theta, c, R)`` for absorption from initial state ``g``.
 
@@ -462,6 +682,7 @@ def solve_ion(model: IonModel, verbose: bool = True,
     # ---- initial state: dense, or the lowest states by deflated ARPACK ------------
     Hi = build_operator(H, 'i')
     E_i, V_i, complete = lowest_states(Hi, model)
+    info['initial_digest'] = initial_digest(H)
     gs, p = thermal_states(E_i, model)
     if not complete and model.n_gs is None and len(gs) == len(E_i):
         warnings.warn("every initial state found is thermally populated; the "
@@ -513,6 +734,8 @@ def solve_ion(model: IonModel, verbose: bool = True,
 
     # ---- isotropic XAS: sum rule and the energy reference ------------------
     gamma = sol.gamma_c
+    sol.prefetch_absorption([(g, vec) for g in gs
+                             for vec, _ in polarization_terms('isotropic', 0.0, npol=sol.npol)])
     e_all, w_all = [], []
     for g, pg in zip(gs, p):
         for vec, wt in polarization_terms('isotropic', 0.0, npol=sol.npol):
